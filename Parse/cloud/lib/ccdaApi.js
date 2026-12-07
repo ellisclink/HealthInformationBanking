@@ -52,7 +52,9 @@ const medName = (r) => (pick(r, ["description", "medication", "name"]) || "").sl
 
 function medBody(r) {
   const s = norm(pick(r, ["status"]));
-  const status = /complet/.test(s) ? "completed" : /stop|discontinu/.test(s) ? "discontinued" : /hold|suspend|pause/.test(s) ? "paused" : "active";
+  const status = /complet|\bended\b/.test(s) ? "completed"
+    : /stop|discontinu|inactive|not active|no longer|abort|cancel|nullified|in error/.test(s) ? "discontinued"
+    : /hold|suspend|pause/.test(s) ? "paused" : "active";
   return {
     medication_name: medName(r), status, source: "document_upload",
     rxnorm_code: pick(r, ["rxnorm", "code"]) || undefined, start_date: dateOf(r) || undefined,
@@ -61,6 +63,7 @@ function medBody(r) {
     notes: "Imported from a C-CDA health record. Dose, schedule and pill count were not imported; please edit them.",
   };
 }
+
 
 // ---------- allergies -> the Health History form's allergy list ----------
 // The form keeps allergies as data.allergies = [{ allergen, reaction }]; safety.js reads that list.
