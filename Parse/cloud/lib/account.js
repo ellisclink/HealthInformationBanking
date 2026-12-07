@@ -16,7 +16,6 @@
 const crypto = require("crypto");
 const sec = require("./security");
 const auth = require("./auth");
-const legal = require("./legal");
 const { SCHEMA } = require("./setup");
 const { M, findAll, create, save, destroyAll, audit, fail } = require("./db");
 
@@ -107,7 +106,7 @@ async function exportData(body, user, ctx) {
   return {
     status: 200, format: EXPORT_FORMAT, exported_at: new Date().toISOString(),
     file_name: `mib-export-${new Date().toISOString().slice(0, 10)}.json`,
-    account: { email: user.user_email, name: user.user_name, role: user.role },
+    account: { email: user.user_email, name: user.user_name, role: user.role, ...(user.role === "physician" ? { npi: user.npi } : {}) },
     counts, data, ...(includeFiles ? { files, files_skipped: filesSkipped } : { files_included: false }),
     note: includeFiles ? undefined : "Uploaded files (PDFs, images) are not in this export. Ask for include_files to add them.",
   };
@@ -170,7 +169,7 @@ async function purgeUser(userId) {
     await destroyAll(await findAll(className, { user_id: userId }));
   }
   await destroyAll(await findAll("AccessLog", { patient_user_id: userId }));
-  // a logged-in viewer's name stays on the patients' logs (the patient is entitled to know who looked) but is cut loose from the account
+  // a physician's name stays on the patients' logs (the patient is entitled to know who looked) but is cut loose from the account
   for (const l of await findAll("AccessLog", { viewer_user_id: userId })) { l.unset("viewer_user_id"); await l.save(null, M); }
   await create("AuditLog", { event: "account_deleted", detail: { user_hash: sha(userId) } });
   try {
@@ -199,14 +198,4 @@ async function processDeletions() {
   return { processed: done.length, failed: failed.length };
 }
 
-// POST /account/accept-terms {accepted: true} — for accounts made before the Terms existed, and whenever the version changes
-async function acceptTerms(body, user, ctx) {
-  if (!body || body.accepted !== true) return fail(400, "Please tick the box to agree to the Terms of Service and Privacy Policy");
-  const u = await new Parse.Query(Parse.User).get(user.user_id, M);
-  u.set(legal.acceptanceFields());
-  await u.save(null, M);
-  await audit({ userId: user.user_id, event: "terms_accepted", ip: ctx.ip, detail: { version: legal.TERMS_VERSION } });
-  return { status: 200, message: "Thank you", terms: legal.status(legal.TERMS_VERSION) };
-}
-
-module.exports = { acceptTerms, exportData, deletionStatus, requestDeletion, cancelDeletion, processDeletions, purgeUser, GRACE_DAYS, CONFIRM_PHRASE };
+module.exports = { exportData, deletionStatus, requestDeletion, cancelDeletion, processDeletions, purgeUser, GRACE_DAYS, CONFIRM_PHRASE };

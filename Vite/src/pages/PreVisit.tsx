@@ -1,14 +1,11 @@
 import { useEffect, useState } from "react";
 import NavigationBar from "../components/NavigationBar";
-import MedicalNotice from "../components/MedicalNotice";
-import { previsitAppointments } from "../data/calendar";
-import { previsitSummary } from "../data/previsit";
+import { api } from "../api";
 
 // Pre-visit summary: pick an appointment (or none), add why you're going and your questions, and get a one-page
 // summary of your medicines, conditions, labs, vitals and diary to print, copy or bring along.
-//   previsitAppointments() (data/calendar.ts: your upcoming appointments, read directly)
-//   previsitSummary() (data/previsit.ts: built in the browser from your own records)
-// Everything is shown as plain text.
+//   GET  /previsit/appointments      POST /previsit/summary
+// Everything from the server is shown as plain text.
 
 type Appt = { event_id: string; title: string; start_time: string; provider_name: string | null };
 type Summary = { text: string; worth_raising: string[]; period: { days: number; from: string; to: string } };
@@ -26,17 +23,17 @@ function PreVisit() {
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    previsitAppointments().then((r) => setAppts(r.appointments)).catch((e) => setError((e as Error).message));
+    api<{ appointments: Appt[] }>("/previsit/appointments").then((r) => setAppts(r.appointments)).catch((e) => setError((e as Error).message));
   }, []);
 
   async function make(e: React.FormEvent) {
     e.preventDefault();
     setBusy(true); setError(""); setNote("");
     try {
-      const r = await previsitSummary({
+      const r = await api<{ summary: Summary }>("/previsit/summary", { method: "POST", body: JSON.stringify({
         ...(eventId ? { event_id: eventId } : {}), reason, concerns, days,
         questions: questions.split("\n").map((q) => q.trim()).filter(Boolean),
-      });
+      }) });
       setSummary(r.summary);
     } catch (err) { setError((err as Error).message); }
     finally { setBusy(false); }
@@ -54,7 +51,6 @@ function PreVisit() {
           <h2>Pre-Visit Summary</h2>
           <p>Get ready for an appointment. This lists what you have recorded; it is not medical advice.</p>
         </section>
-        <MedicalNotice kind="summary" />
         {error && <p className="notice error" role="alert">{error}</p>}
 
         <section className="settings-card no-print">
@@ -92,7 +88,7 @@ function PreVisit() {
           <section className="settings-card" aria-label="Your summary">
             {summary.worth_raising.length > 0 && (
               <div className="notice">
-                <strong>Things you may want to ask about</strong> <small>(facts from your own records, not advice)</small>
+                <strong>Worth raising</strong>
                 <ul>{summary.worth_raising.map((w, i) => <li key={i}>{w}</li>)}</ul>
               </div>
             )}

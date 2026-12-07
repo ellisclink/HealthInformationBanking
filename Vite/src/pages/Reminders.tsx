@@ -1,17 +1,14 @@
 import { useEffect, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import NavigationBar from "../components/NavigationBar";
-import { listMedications } from "../data/medications";
-import { listDevices, listSupplies } from "../data/respiratory";
-import { createReminder, listReminders, removeReminder, updateReminder } from "../data/reminders";
-import { getSettings, putSettings } from "../data/notifications";
-import { listEvents } from "../data/calendar";
+import { api } from "../api";
 
 // Reminders: repeating or one-time reminders (medicine, refill, appointment, device part, custom)
 // and the switches for the automatic alerts.
-//   reminders: data/reminders.ts (list, add, edit, turn off / on, remove: the Parse SDK)
-//   automatic alert settings: data/notifications.ts (getSettings, putSettings: the Parse SDK)
+//   GET/POST /reminders, PUT/DELETE /reminders/:id
+//   GET/PUT /notifications/settings
 // Snooze is on the notification bell, not on this page.
-// Linked items: listMedications() (data/medications.ts), listDevices() + listSupplies() (data/respiratory.ts), listEvents() (data/calendar.ts).
+// Linked items: GET /medications, GET /respiratory/devices (+ /:id/supplies), GET /calendar/events.
 
 type ReminderType = "medication" | "refill" | "appointment" | "device_supply" | "custom";
 type Freq = "daily" | "weekly" | "once";
@@ -38,7 +35,7 @@ type Reminder = {
 type MedOption = { medication_id: string | number; medication_name: string };
 type Device = { device_id: string | number; name: string };
 type Supply = { supply_id: string | number; device_id: string | number; part_name: string };
-type EventOption = { event_id: string; title: string; start_time: string };
+type EventOption = { event_id: string; title: string; start_time: string; source_reminder_id?: string | null };
 
 type Settings = { low_stock: boolean; appointments: boolean; supplies: boolean; disposal: boolean; email: boolean };
 type SettingKey = keyof Settings;
@@ -160,6 +157,15 @@ const sortedTimes = (a: string[]) => [...a].sort();
 function Reminders() {
   const [reminders, setReminders] = useState<Reminder[]>([]);
   const [loading, setLoading] = useState(true);
+  const [params] = useSearchParams();
+  const linkedReminder = params.get("reminder");
+
+  useEffect(() => {
+    if (loading || !linkedReminder) return;
+    const card = document.getElementById(`reminder-${linkedReminder}`);
+    card?.scrollIntoView({ block: "center" });
+    card?.focus({ preventScroll: true });
+  }, [loading, linkedReminder]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
@@ -182,21 +188,21 @@ function Reminders() {
   const [settingsError, setSettingsError] = useState("");
 
   async function loadReminders() {
-    const r = await listReminders();
+    const r = await api<{ reminders: Reminder[] }>("/reminders");
     setReminders(r.reminders || []);
   }
 
   useEffect(() => {
     let alive = true;
-    listReminders()
+    api<{ reminders: Reminder[] }>("/reminders")
       .then((r) => { if (alive) setReminders(r.reminders || []); })
       .catch((e) => { if (alive) setError(errText(e)); })
       .finally(() => { if (alive) setLoading(false); });
 
-    getSettings()
+    api<{ settings?: Partial<Settings> } & Partial<Settings>>("/notifications/settings")
       .then((r) => {
         if (!alive) return;
-        const s = r.settings;
+        const s = r.settings ?? r;
         setSettings({
           low_stock: !!s.low_stock, appointments: !!s.appointments, supplies: !!s.supplies,
           disposal: !!s.disposal, email: !!s.email,
@@ -207,12 +213,12 @@ function Reminders() {
     // the linked-item lists are extras: the page still works without them
     const failed: string[] = [];
     Promise.all([
-      listMedications().catch(() => { failed.push("medicines"); return [] as MedOption[]; }),
-      listEvents().then((r): EventOption[] => r.events || []).catch(() => { failed.push("appointments"); return [] as EventOption[]; }),
-      listDevices().then((r): Device[] => r.devices || []).catch(() => { failed.push("devices"); return [] as Device[]; }),
+      api<{ medications: MedOption[] }>("/medications").then((r) => r.medications || []).catch(() => { failed.push("medicines"); return [] as MedOption[]; }),
+      api<{ events: EventOption[] }>("/calendar/events").then((r) => r.events || []).catch(() => { failed.push("appointments"); return [] as EventOption[]; }),
+      api<{ devices: Device[] }>("/respiratory/devices").then((r) => r.devices || []).catch(() => { failed.push("devices"); return [] as Device[]; }),
     ]).then(async ([m, ev, dev]) => {
       const sup = (await Promise.all(dev.map((d) =>
-        listSupplies(String(d.device_id))
+        api<{ supplies: Supply[] }>(`/respiratory/devices/${encodeURIComponent(String(d.device_id))}/supplies`)
           .then((r) => (r.supplies || []).map((s) => ({ ...s, device_id: d.device_id })))
           .catch(() => { if (!failed.includes("device parts")) failed.push("device parts"); return [] as Supply[]; }),
       ))).flat();
@@ -249,7 +255,7 @@ function Reminders() {
     setTimeout(() => document.getElementById("reminder-form")?.scrollIntoView({ behavior: "smooth", block: "start" }), 0);
   }
 
-  function setType(type: ReminderType) { patch({ type, linkedId: "", deviceId: "" }); }
+  function setType(type: ReminderType) { patch({ type, linkedId: "", deviceId: "", ...(type === "appointment" ? { freq: "once" as Freq } : {}) }); }
   function setTime(i: number, v: string) { setForm((f) => ({ ...f, times: f.times.map((t, j) => (j === i ? v : t)) })); }
   function addTime() { setForm((f) => (f.times.length >= MAX_TIMES ? f : { ...f, times: [...f.times, "12:00"] })); }
   function removeTime(i: number) { setForm((f) => (f.times.length <= 1 ? f : { ...f, times: f.times.filter((_, j) => j !== i) })); }
@@ -264,6 +270,7 @@ function Reminders() {
   // (the server re-checks a once time or a schedule change as "must be in the future" whenever it is sent).
   function buildBody(): { body?: Record<string, unknown>; error?: string } {
     const f = form;
+    if (managedAppointment && f.freq !== "once") return { error: "Choose Just once for a new calendar appointment." };
     if (f.type !== "custom" && !f.linkedId && !f.title.trim()) {
       return { error: "Choose what this reminder is for, or type a name." };
     }
@@ -309,8 +316,13 @@ function Reminders() {
     setBusy(true);
     try {
       const r = editing
-        ? await updateReminder(editing.reminder_id, body)
-        : await createReminder(body);
+        ? await api<{ message?: string }>(`/reminders/${encodeURIComponent(editing.reminder_id)}`, { method: "PUT", body: JSON.stringify(body) })
+        : await api<{ message?: string }>("/reminders", { method: "POST", body: JSON.stringify(body) });
+      // Refresh appointment options as well, so the new event is available immediately.
+      try {
+        const calendar = await api<{ events: EventOption[] }>("/calendar/events");
+        setEvents([...new Map((calendar.events || []).map((ev) => [ev.event_id, ev])).values()]);
+      } catch { /* The reminder save succeeded; calendar options can refresh on the next visit. */ }
       closeForm();
       setMessage(r.message || (editing ? "Reminder updated" : "Reminder added"));
     } catch (e) { setFormError(errText(e)); setBusy(false); return; }
@@ -322,7 +334,7 @@ function Reminders() {
   async function toggleActive(r: Reminder) {
     setBusy(true); setError(""); setMessage(""); setRefreshError("");
     try {
-      await updateReminder(r.reminder_id, { active: !r.active });
+      await api(`/reminders/${encodeURIComponent(r.reminder_id)}`, { method: "PUT", body: JSON.stringify({ active: !r.active }) });
       setMessage(r.active ? `"${r.title}" turned off` : `"${r.title}" turned on`);
     } catch (e) { setError(errText(e)); setBusy(false); return; }
     try { await loadReminders(); }
@@ -334,7 +346,7 @@ function Reminders() {
     if (!window.confirm(`Delete the reminder "${r.title}"?`)) return;
     setBusy(true); setError(""); setMessage(""); setRefreshError("");
     try {
-      const res = await removeReminder(r.reminder_id);
+      const res = await api<{ message?: string }>(`/reminders/${encodeURIComponent(r.reminder_id)}`, { method: "DELETE" });
       if (editing?.reminder_id === r.reminder_id) closeForm();
       setMessage(res.message || "Reminder removed");
     } catch (e) { setError(errText(e)); setBusy(false); return; }
@@ -351,7 +363,7 @@ function Reminders() {
     setSettings((s) => (s ? { ...s, [key]: value } : s));
     setPending((p) => [...p, key]);
     try {
-      await putSettings({ [key]: value });
+      await api("/notifications/settings", { method: "PUT", body: JSON.stringify({ [key]: value }) });
     } catch (e) {
       setSettings((s) => (s ? { ...s, [key]: before } : s));
       setSettingsError(errText(e));
@@ -361,7 +373,10 @@ function Reminders() {
   }
 
   // ---- linked-item choices ----
-  const needsLink = form.type !== "custom";
+  const managedAppointment = form.type === "appointment" && (
+    !form.linkedId || events.some((ev) => ev.event_id === form.linkedId && ev.source_reminder_id === editing?.reminder_id)
+  );
+  const needsLink = form.type !== "custom" && !managedAppointment;
   const missingMed = !!editing && form.linkedId && !meds.some((m) => String(m.medication_id) === form.linkedId);
   const missingEvent = !!editing && form.linkedId && !events.some((e) => e.event_id === form.linkedId);
   const missingSupply = !!editing && form.linkedId && !supplies.some((s) => String(s.supply_id) === form.linkedId);
@@ -413,10 +428,10 @@ function Reminders() {
 
                 {form.type === "appointment" && (
                   <label>Appointment
-                    <select value={form.linkedId} onChange={(e) => patch({ linkedId: e.target.value })}>
-                      <option value="">Choose an appointment</option>
+                    <select value={form.linkedId} onChange={(e) => patch({ linkedId: e.target.value, ...(!e.target.value ? { freq: "once" as Freq } : {}) })}>
+                      <option value="">Create a new calendar appointment</option>
                       {missingEvent && <option value={form.linkedId}>{keepName}</option>}
-                      {events.map((ev) => {
+                      {events.filter((ev) => !ev.source_reminder_id || ev.source_reminder_id === editing?.reminder_id).map((ev) => {
                         const d = new Date(ev.start_time);
                         return (
                           <option key={ev.event_id} value={ev.event_id}>
@@ -452,12 +467,13 @@ function Reminders() {
                 </label>
 
                 <label>How often? *
-                  <select value={form.freq} onChange={(e) => patch({ freq: e.target.value as Freq })}>
+                  <select value={form.freq} disabled={managedAppointment} onChange={(e) => patch({ freq: e.target.value as Freq })}>
                     {FREQS.map((x) => <option key={x.key} value={x.key}>{x.label}</option>)}
                   </select>
                 </label>
               </div>
 
+              {managedAppointment && <p className="form-hint">A calendar appointment will be saved at the date and time below. Editing or deleting this reminder also updates or removes that appointment. Turning alerts off keeps the appointment on your calendar.</p>}
               {form.freq === "once" ? (
                 <div className="med-add-grid">
                   <label>Date and time *
@@ -522,7 +538,7 @@ function Reminders() {
           ) : (
             <div className="med-list">
               {reminders.map((r) => (
-                <article key={r.reminder_id} className={`med-card ${r.active ? "" : "inactive"}`}>
+                <article key={r.reminder_id} id={`reminder-${r.reminder_id}`} tabIndex={-1} className={`med-card ${r.active ? "" : "inactive"}`}>
                   <div className="med-main">
                     <div>
                       <h3>{r.title}</h3>

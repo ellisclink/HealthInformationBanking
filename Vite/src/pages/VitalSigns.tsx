@@ -1,10 +1,7 @@
 import { useEffect, useState } from 'react';
-import MedicalNotice from "../components/MedicalNotice";
 import NavigationBar from '../components/NavigationBar';
 import VitalTrendChart from '../components/VitalTrendChart';
-import { type VitalCard, type VitalType } from '../api';
-import { vitalTypes } from '../data/vitalTypes';
-import { addReading, listReadings, quickLook, removeReading as deleteReading } from '../data/vitals';
+import { api, type VitalCard, type VitalType } from '../api';
 
 type BmiInfo = { category: string | null; note: string | null; age: number | null };
 type BmiToday = { measured_at?: string; source?: string; bmi_info?: BmiInfo };
@@ -25,7 +22,7 @@ function BmiCard({ card, bucket }: { card: VitalCard; bucket: 'day' | 'month' })
       <p>Latest: {dateOf(today.measured_at)} ({today.age_label})</p>
       {today.source === 'calculated' && <p><strong>Calculated</strong> from your weight and height</p>}
       <p className={`range-status ${today.evaluation.status}`}>{today.evaluation.status.replaceAll('_', ' ')} · {today.evaluation.range.source.replaceAll('_', ' ')}</p>
-      {info?.category && <p>Category (adults): {info.category}. <small>BMI is a rough guide. It does not account for muscle, age or body type. Ask your doctor what it means for you.</small></p>}
+      {info?.category && <p>Category (adults): {info.category}</p>}
       {info && !info.category && info.note && <p>{info.note}</p>}
     </>}
     <VitalTrendChart card={card} bucket={bucket} />{card.change && <p>Change: {card.change.delta > 0 ? '+' : ''}{card.change.delta} {card.unit} ({card.change.direction})</p>}
@@ -35,6 +32,7 @@ function BmiCard({ card, bucket }: { card: VitalCard; bucket: 'day' | 'month' })
 function VitalSigns() {
   const [types, setTypes] = useState<VitalType[]>([]);
   const [cards, setCards] = useState<VitalCard[]>([]);
+  const [oldestFirst, setOldestFirst] = useState(false);
   const [history, setHistory] = useState<HistoryRow[]>([]);
   const [selected, setSelected] = useState('');
   const [value, setValue] = useState('');
@@ -46,16 +44,21 @@ function VitalSigns() {
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
   const [removing, setRemoving] = useState('');
+  const sortedHistory = [...history].sort((a, b) => {
+    const dateOrder = Date.parse(a.measured_at) - Date.parse(b.measured_at);
+    return oldestFirst ? dateOrder : -dateOrder;
+  });
   const type = types.find(t => t.vital_type === selected);
 
   async function refresh(period: string) {
-    const [result, recent] = await Promise.all([quickLook(period), listReadings({ limit: 25 })]);
+    const [result, recent] = await Promise.all([
+      api<{ cards: VitalCard[] }>(`/vitals/quick-look?range=${period}`), api<{ readings: HistoryRow[] }>('/vitals?limit=25'),
+    ]);
     setCards(result.cards); setHistory(recent.readings);
   }
   useEffect(() => {
-    const t: VitalType[] = vitalTypes();
-    Promise.all([quickLook(range), listReadings({ limit: 25 })])
-      .then(([c, h]) => { setTypes(t); setSelected(t[0]?.vital_type || ''); setCards(c.cards); setHistory(h.readings); })
+    Promise.all([api<{ types: VitalType[] }>('/vitals/types'), api<{ cards: VitalCard[] }>(`/vitals/quick-look?range=${range}`), api<{ readings: HistoryRow[] }>('/vitals?limit=25')])
+      .then(([t, c, h]) => { setTypes(t.types); setSelected(t.types[0]?.vital_type || ''); setCards(c.cards); setHistory(h.readings); })
       .catch(e => setError(e.message)).finally(() => setLoading(false));
   }, []);
 
@@ -63,11 +66,11 @@ function VitalSigns() {
     event.preventDefault(); setBusy(true); setError(''); setMessage('');
     try {
       if (!selected || !Number.isFinite(Number(value)) || value === '') throw new Error('Choose a type and enter a reading.');
-      const saved = await addReading({
+      const saved = await api<{ bmi?: { action: string; reason?: string } }>('/vitals', { method: 'POST', body: JSON.stringify({
         vital_type: selected, value_numeric: Number(value),
         ...(type?.is_dual_value ? { value_secondary: Number(secondary) } : {}),
-        ...(measured ? { measured_at: new Date(measured) } : {}),
-      });
+        ...(measured ? { measured_at: new Date(measured).toISOString() } : {}),
+      }) });
       await refresh(range); setValue(''); setSecondary(''); setMeasured('');
       setMessage(saved.bmi?.action === 'created' ? 'Reading saved. BMI was calculated from your weight and height.'
         : saved.bmi?.reason ? `Reading saved. BMI was not calculated: ${saved.bmi.reason}` : 'Reading saved.');
@@ -80,7 +83,7 @@ function VitalSigns() {
     if (!window.confirm(affectsBmi ? 'Remove this reading? Its calculated BMI will also be removed.' : "Remove this reading? This can't be undone.")) return;
     setRemoving(r.vital_log_id); setError(''); setMessage('');
     try {
-      await deleteReading(r.vital_log_id);
+      await api(`/vitals/${r.vital_log_id}`, { method: 'DELETE' });
       await refresh(range); setMessage('Reading removed.');
     } catch (e) { setError((e as Error).message); }
     finally { setRemoving(''); }
@@ -93,7 +96,6 @@ function VitalSigns() {
   }
   return <><NavigationBar /><main className="page-container feature-page">
     <h2>Vital Signs</h2><p>Log readings and review changes over time. Range indicators use the backend’s reference or personal target values.</p>
-    <MedicalNotice kind="results" />
     {error && <p className="notice error" role="alert">{error}</p>}{message && <p className="notice success" role="status">{message}</p>}
     <form className="feature-card feature-form" onSubmit={record}><h3>Record a reading</h3>
       <label>Vital sign<select required value={selected} onChange={e => { setSelected(e.target.value); setValue(''); setSecondary(''); }}>{types.map(t => <option key={t.vital_type} value={t.vital_type}>{t.display_name}</option>)}</select></label>
@@ -110,8 +112,14 @@ function VitalSigns() {
       <VitalTrendChart card={card} bucket={range === 'year' || range === 'all' ? 'month' : 'day'} />{card.change && <p>Change: {card.change.delta > 0 ? '+' : ''}{card.change.delta} {card.unit} ({card.change.direction})</p>}
     </article>)}</div>}
     {history.length > 0 && <section className="feature-card" aria-labelledby="vital-history-heading"><h3 id="vital-history-heading">Recent readings</h3>
-      <table className="access-log"><thead><tr><th scope="col">Date</th><th scope="col">Vital sign</th><th scope="col">Reading</th><th scope="col">Source</th><th scope="col">Actions</th></tr></thead>
-        <tbody>{history.map(r => <tr key={r.vital_log_id}>
+      <table className="access-log"><thead><tr><th scope="col" aria-sort={oldestFirst ? 'ascending' : 'descending'}>
+        <button className="secondary-button" type="button"
+          aria-label={oldestFirst ? 'Date: oldest first. Sort newest first' : 'Date: newest first. Sort oldest first'}
+          onClick={() => setOldestFirst(previous => !previous)}>
+          Date <span aria-hidden="true">{oldestFirst ? '↑' : '↓'}</span>
+        </button>
+      </th><th scope="col">Vital sign</th><th scope="col">Reading</th><th scope="col">Source</th><th scope="col">Actions</th></tr></thead>
+        <tbody>{sortedHistory.map(r => <tr key={r.vital_log_id}>
           <td>{dateOf(r.measured_at)}</td>
           <td>{types.find(t => t.vital_type === r.vital_type)?.display_name || r.vital_type.replaceAll('_', ' ')}</td>
           <td>{r.value_numeric}{r.value_secondary != null ? `/${r.value_secondary}` : ''} {r.unit || ''}{r.vital_type === 'bmi' && r.bmi_info?.category ? ` (${r.bmi_info.category})` : ''}</td>

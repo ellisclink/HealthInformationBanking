@@ -1,9 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { getMedicationById, logDose } from "../data/medications";
-import * as inbox from "../data/notifications";
-import type { Notice } from "../data/notifications";
-import { snoozeReminder } from "../data/reminders";
+import { api } from "../api";
+
+type Notice = {
+  notification_id: string;
+  kind: string;
+  title: string;
+  message: string | null;
+  link: string | null;
+  action: string | null;
+  read_at: string | null;
+  dismissed_at: string | null;
+  created_at: string;
+  reminder_id: string | null;
+};
 
 const POLL_MS = 60_000;
 
@@ -34,7 +44,7 @@ function NotificationBell() {
 
   const refreshCount = useCallback(async () => {
     try {
-      const r = await inbox.countUnread();
+      const r = await api<{ count: number }>("/notifications/count");
       setUnread(r.count || 0);
     } catch {
       // a failed background poll is not worth interrupting the page for
@@ -44,7 +54,7 @@ function NotificationBell() {
   const loadList = useCallback(async () => {
     setLoading(true);
     try {
-      const r = await inbox.listNotifications();
+      const r = await api<{ notifications: Notice[]; unread: number }>("/notifications");
       setItems(r.notifications || []);
       setUnread(r.unread || 0);
     } catch (err) {
@@ -104,13 +114,18 @@ function NotificationBell() {
   }
 
   const markRead = (id: string) =>
-    run(() => inbox.markRead(id));
+    run(() => api(`/notifications/${encodeURIComponent(id)}/read`, { method: "POST" }));
 
   const dismiss = (id: string) =>
-    run(() => inbox.dismiss(id));
+    run(() => api(`/notifications/${encodeURIComponent(id)}`, { method: "DELETE" }));
 
   const snooze = (n: Notice) =>
-    run(() => snoozeReminder(String(n.reminder_id), 15));
+    run(() =>
+      api(`/reminders/${encodeURIComponent(String(n.reminder_id))}/snooze`, {
+        method: "POST",
+        body: JSON.stringify({ minutes: 15 }),
+      }),
+    );
 
   // Logging a dose is never retried automatically: the button is disabled while the request is
   // in flight, and once the dose is saved it stays hidden even if marking the item read fails.
@@ -126,17 +141,19 @@ function NotificationBell() {
     setBusyDose((s) => new Set(s).add(id));
     let saved = false;
     try {
-      await logDose(await getMedicationById(medId), "taken");
+      await api(`/medications/${encodeURIComponent(medId)}/doses`, {
+        method: "POST",
+        body: JSON.stringify({ dose_status: "taken" }),
+      });
       saved = true;
       setDoseLogged((s) => new Set(s).add(id));
       setError("");
-      await inbox.markRead(id);
+      await api(`/notifications/${encodeURIComponent(id)}/read`, { method: "POST" });
     } catch (err) {
       setError(
         saved
           ? `Your dose was logged, but the notification could not be marked read: ${errorText(err)}`
-          // the medication was deleted since the reminder was sent (same text as the old route)
-          : errorText(err) === "Not found" ? "Medication not found" : errorText(err),
+          : errorText(err),
       );
     } finally {
       doseBusy.current.delete(id);
@@ -149,13 +166,13 @@ function NotificationBell() {
     await loadList();
   }
 
-  const readAll = () => run(() => inbox.readAll());
-  const clearRead = () => run(() => inbox.clearRead());
+  const readAll = () => run(() => api("/notifications/read-all", { method: "POST" }));
+  const clearRead = () => run(() => api("/notifications?read=true", { method: "DELETE" }));
 
   async function openItem(n: Notice) {
     if (!n.read_at) {
       try {
-        await inbox.markRead(n.notification_id);
+        await api(`/notifications/${encodeURIComponent(n.notification_id)}/read`, { method: "POST" });
       } catch (err) {
         setError(errorText(err));
         return;

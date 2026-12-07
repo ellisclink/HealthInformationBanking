@@ -4,15 +4,19 @@ import { api, currentName, type Me } from "../api";
 import {
   ALCOHOL_OPTIONS, CONDITIONS, MARITAL_OPTIONS, RACE_OPTIONS, SEX_OPTIONS, TOBACCO_OPTIONS,
   ageFrom, compactHealthHistory, emptyHealthHistory, isNonPrescription, medicationLine, normalizeHealthHistory,
-  type Allergy, type HealthHistory, type Immunization, type Medication, type Surgery,
+  type Allergy, type FormMedication, type HealthHistory, type Immunization, type Medication, type Surgery,
 } from "../healthHistory";
-import { addMedication as saveMedication, listMedications, type Med } from "../data/medications";
-import { getRecord, putRecord } from "../data/records";
 
+type TrackedMed = FormMedication & { medication_id: number; status: string };
 type MedKind = "prescription" | "non_prescription";
 
+type RecordResponse = {
+  data: unknown;
+  updated_at: string | null;
+};
+
 // The patient's health history, laid out like the paper intake form a doctor's
-// office hands you. Saved as the patient's record (MedicalRecord, data/records.ts), which is what
+// office hands you. Saved as the patient's record (PUT /api/records), which is what
 // share codes show under "Medical record".
 // Medications are listed from the Medications tracker; "+ Add" goes to that page and
 // comes back here when the medication is saved.
@@ -20,7 +24,7 @@ function HealthHistoryForm() {
   const navigate = useNavigate();
   const location = useLocation();
   const addedName = (location.state as { addedMedication?: string } | null)?.addedMedication;
-  const [meds, setMeds] = useState<Med[]>([]);
+  const [meds, setMeds] = useState<TrackedMed[]>([]);
   const [form, setForm] = useState<HealthHistory>(() => emptyHealthHistory(currentName()));
   const [meta, setMeta] = useState<{ updated_at: string | null }>({ updated_at: null });
   const [loading, setLoading] = useState(true);
@@ -31,8 +35,8 @@ function HealthHistoryForm() {
 
   useEffect(() => {
     Promise.all([
-      getRecord(),
-      listMedications(),
+      api<RecordResponse>("/records"),
+      api<{ medications: TrackedMed[] }>("/medications"),
       api<Me>("/me").catch(() => null),
     ])
       .then(([r, m, me]) => {
@@ -40,7 +44,7 @@ function HealthHistoryForm() {
         // start with the account email if the form doesn't have one yet
         if (!h.patient.email && me?.email) h.patient.email = me.email;
         setForm(h);
-        setMeds(m.filter((x) => x.status === "active" || x.status === "paused"));
+        setMeds(m.medications.filter((x) => x.status === "active" || x.status === "paused"));
         setMeta({ updated_at: r.updated_at });
       })
       .catch((e) => setError((e as Error).message))
@@ -60,11 +64,11 @@ function HealthHistoryForm() {
     const old = form[key][index];
     setBusy(true); setError(""); setMessage("");
     try {
-      const saved = await saveMedication({
+      const r = await api<{ medication: TrackedMed }>("/medications", { method: "POST", body: JSON.stringify({
         medication_name: old.name.trim(), medication_type: kind, quantity_on_hand: 0,
         ...(old.dose.trim() ? { instructions: old.dose.trim() } : {}),
-      });
-      setMeds((list) => [...list, saved]);
+      }) });
+      setMeds((list) => [...list, r.medication]);
       update((f) => ({ ...f, [key]: f[key].filter((_, i) => i !== index) }));
       setMessage(`${old.name} moved to your Medications. Save the form to finish, then set its pill count on the Medications page.`);
     } catch (e) { setError((e as Error).message); }
@@ -108,8 +112,8 @@ function HealthHistoryForm() {
     if (!form.patient.name.trim()) { setError("Please enter your name."); return; }
     setBusy(true); setError(""); setMessage("");
     try {
-      const saved = await putRecord(compactHealthHistory(form));
-      setMeta({ updated_at: saved.updated_at ?? new Date().toISOString() });
+      await api("/records", { method: "PUT", body: JSON.stringify({ data: compactHealthHistory(form) }) });
+      setMeta({ updated_at: new Date().toISOString() });
       setDirty(false);
       setMessage("Saved.");
     } catch (e) { setError((e as Error).message); }

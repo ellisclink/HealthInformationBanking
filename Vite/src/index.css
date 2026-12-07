@@ -495,6 +495,10 @@ input {
   gap: 14px;
 }
 
+.diary-filters {
+  grid-template-columns: 2fr 1fr 1fr;
+}
+
 .diary-form-card input,
 .diary-form-card select,
 .diary-form-card textarea,
@@ -683,4 +687,70 @@ input {
   .diary-filters {
     grid-template-columns: 1fr;
   }
+}
+
+/* Week 9: category colors supplement visible text labels. */
+.mg-chip[data-category="medication"] { border-left: 4px solid #7254a3; }
+.mg-chip[data-category="appointment"] { border-left: 4px solid #277c64; }
+.med-actions form.med-add-grid { flex-basis: 100%; min-width: 0; }
+.med-actions form input, .med-actions form select { max-width: 100%; box-sizing: border-box; }
+@media (max-width: 600px) { .med-actions form.med-add-grid { grid-template-columns: minmax(0, 1fr); } }
+
+.calendar-category-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .65rem 1rem;
+  border: 1px solid #cbd5e1;
+  border-radius: .65rem;
+  margin: 0 0 1rem;
+  padding: .75rem 1rem;
+}
+
+.calendar-category-filters legend,
+.calendar-event-details dt {
+  font-weight: 650;
+}
+
+.calendar-category-filters label {
+  display: inline-flex;
+  align-items: center;
+  gap: .4rem;
+}
+
+.calendar-event-details summary {
+  cursor: pointer;
+  padding-block: .35rem;
+}
+
+.calendar-event-details dl {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: .4rem .75rem;
+  margin: .55rem 0 .75rem;
+}
+
+.calendar-event-details dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.diary-follow-up {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: .75rem;
+  color: #17372d;
+  background: #ecf7f1;
+  border: 1px solid #b4d5c1;
+  border-radius: .75rem;
+  padding: .85rem 1rem;
+  margin-block: 0 1rem;
+}
+
+.diary-follow-up h3,
+.diary-follow-up p {
+  margin: .2rem 0;
 }

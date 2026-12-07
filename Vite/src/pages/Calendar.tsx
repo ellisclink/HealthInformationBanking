@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Link } from "react-router-dom";
 import NavigationBar from "../components/NavigationBar";
 import { api, localDate } from "../api";
-import * as cal from "../data/calendar";
-import type { IcsFile } from "../data/calendar";
 
 // The calendar feed is served by the backend (Parse/cloud/app.js), not by the website. On Back4app set
 // VITE_FEED_BASE_URL to the backend's web address (App Settings > Domains, e.g. https://yourapp.b4a.app).
@@ -10,18 +9,21 @@ import type { IcsFile } from "../data/calendar";
 const FEED_BASE = (String(import.meta.env.VITE_FEED_BASE_URL || "").trim() || window.location.origin).replace(/\/+$/, "");
 
 // Calendar: appointments, reminders and other events, including repeating ones.
-// The events are read and written with the Parse SDK (data/calendar.ts, the same answers as the old routes):
-//   cal.listEvents({startDate, endDate, timeZone})  -> { events } (a repeating event comes back once per occurrence)
-//   cal.upcomingEvents({limit, timeZone})          -> { events } (the next occurrences)
-//   cal.getEvent(id)                               -> { event } (the whole series, used for editing)
-//   cal.createEvent / cal.updateEvent              -> save (time_zone is sent every time)
-//   cal.removeEvent(id)                            -> delete the whole series
-//   cal.skipOccurrence(id, date)                   -> skip one occurrence
-//   cal.eventIcs(id), cal.calendarIcs()            -> { ics, filename, content_type } (written in the browser)
-// The subscribe links are still api /calendar/feed-tokens (the feed is served by the backend).
-// Everything is shown as plain text.
+//   GET    /calendar/events?startDate=&endDate=&timeZone=  -> { events } (a repeating event comes back once per occurrence)
+//   GET    /calendar/upcoming?limit=&timeZone=             -> { events } (the next occurrences)
+//   GET    /calendar/events/:id                            -> { event } (the whole series, used for editing)
+//   POST   /calendar/events, PUT /calendar/events/:id      -> save (time_zone is sent every time)
+//   DELETE /calendar/events/:id                            -> delete the whole series
+//   DELETE /calendar/events/:id/occurrences/:date          -> skip one occurrence
+//   GET    /calendar/events/:id/ics, GET /calendar/ics     -> { ics, filename, content_type }
+// Everything from the server is shown as plain text.
 
 const CATEGORIES = ["appointment", "medication", "reminder", "personal", "lab", "procedure"] as const;
+const CATEGORY_LABELS: Record<typeof CATEGORIES[number], string> = {
+  appointment: "Appointments", medication: "Medication schedules", reminder: "Reminders",
+  personal: "Personal", lab: "Labs", procedure: "Procedures",
+};
+const eventCategory = (event: CalEvent) => event.source_medication_id ? "medication" : event.category;
 const STATUSES = ["scheduled", "completed", "cancelled"] as const;
 const REPEATS = [
   { key: "none", label: "Does not repeat" },
@@ -38,6 +40,8 @@ const END_TYPES = [
 const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 
 type CalEvent = {
+  source_medication_id?: string;
+  source_reminder_id?: string | null;
   event_id: string | number; title: string; description: string | null; category: string;
   start_time: string; end_time: string | null; all_day: boolean; location: string | null;
   provider_name: string | null; status: string; condition_id?: string | null;
@@ -46,6 +50,7 @@ type CalEvent = {
   exceptions: string[] | null;
   occurrence_date?: string;   // set on each row of a repeating event
 };
+type IcsReply = { ics: string; filename?: string; content_type?: string };
 // subscribe links (D-016): the token itself comes back only once, from the create call
 type FeedLink = {
   token_id: string; label: string | null; expires_at: string | null; revoked_at: string | null;
@@ -186,10 +191,6 @@ function eventDays(e: CalEvent) {
   return Array.from({ length: span + 1 }, (_, i) => addDays(from, i));
 }
 // "All day", plus the occurrence's own dates when it spans several days (a repeat starts on its occurrence_date, not the series' first date)
-function allDayText(e: CalEvent) {
-  const days = eventDays(e);
-  return days.length > 1 ? `All day, ${fmtDate(days[0])} to ${fmtDate(days[days.length - 1])}` : "All day";
-}
 const fmtTime = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 const chipTime = (e: CalEvent) => (e.all_day ? "All day" : fmtTime(e.start_time));
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
@@ -328,6 +329,7 @@ function Calendar() {
   const [to, setTo] = useState(() => { const d = new Date(); d.setDate(d.getDate() + 90); return localDate(d); });
   const [events, setEvents] = useState<CalEvent[]>([]);
   const [upcoming, setUpcoming] = useState<CalEvent[]>([]);
+  const [hiddenCategories, setHiddenCategories] = useState<string[]>([]);
   const [upcomingError, setUpcomingError] = useState("");
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -358,7 +360,8 @@ function Calendar() {
     const stale = () => mine !== monthSeq.current || start !== rangeRef.current.start || end !== rangeRef.current.end;
     try {
       // the server cuts days at UTC midnight, so ask for one extra day on each side; days are placed locally below
-      const r = await cal.listEvents({ startDate: addDays(start, -1), endDate: addDays(end, 1), timeZone: timeZone(), limit: MONTH_LIMIT });
+      const qs = new URLSearchParams({ startDate: addDays(start, -1), endDate: addDays(end, 1), timeZone: timeZone(), limit: String(MONTH_LIMIT) });
+      const r = await api<{ events: CalEvent[] }>(`/calendar/events?${qs.toString()}`);
       if (stale()) return;
       setMonthEvents(r.events); setMonthError("");
     } catch (e) {
@@ -378,6 +381,7 @@ function Calendar() {
     const visible = new Set(gridList);
     const map = new Map<string, CalEvent[]>();
     for (const e of monthEvents) {
+      if (hiddenCategories.includes(eventCategory(e))) continue;
       for (const day of eventDays(e)) {
         if (!visible.has(day)) continue;
         const list = map.get(day);
@@ -388,7 +392,7 @@ function Calendar() {
       list.sort((a, b) => Number(!!b.all_day) - Number(!!a.all_day) || a.start_time.localeCompare(b.start_time));
     }
     return map;
-  }, [monthEvents, gridList]);
+  }, [monthEvents, gridList, hiddenCategories]);
 
   function showMonth(year: number, month: number) {
     const days = gridDays(year, month);
@@ -410,8 +414,9 @@ function Calendar() {
     const mine = ++seq.current;
     const tz = timeZone();
     const [list, soon] = await Promise.all([
-      cal.listEvents({ startDate: start, endDate: end, timeZone: tz }),
-      cal.upcomingEvents({ limit: 10, timeZone: tz }).catch((e: Error) => e),
+      api<{ events: CalEvent[] }>(`/calendar/events?${new URLSearchParams({ startDate: start, endDate: end, timeZone: tz }).toString()}`),
+      api<{ events: CalEvent[] }>(`/calendar/upcoming?${new URLSearchParams({ limit: "10", timeZone: tz }).toString()}`)
+        .catch((e: Error) => e),
     ]);
     if (mine !== seq.current) return;
     setEvents(list.events);
@@ -457,7 +462,7 @@ function Calendar() {
     setBusy(true); setError(""); setMessage(""); setRefreshError("");
     try {
       // a list row is one occurrence; editing changes the whole series, so load the stored event
-      const r = await cal.getEvent(String(id));
+      const r = await api<{ event: CalEvent }>(`/calendar/events/${encodeURIComponent(String(id))}`);
       setEditingId(id); setForm(formFromEvent(r.event)); setFormOpen(true);
       setTimeout(() => document.getElementById("calendar-form")?.scrollIntoView({ behavior: "smooth", block: "start" }), 0);
     } catch (e) { setError((e as Error).message); }
@@ -507,7 +512,10 @@ function Calendar() {
     setBusy(true);
     const wasEdit = editingId !== null;
     try {
-      const r = wasEdit ? await cal.updateEvent(String(editingId), body) : await cal.createEvent(body);
+      const r = await api<{ message?: string }>(
+        wasEdit ? `/calendar/events/${encodeURIComponent(String(editingId))}` : "/calendar/events",
+        { method: wasEdit ? "PUT" : "POST", body: JSON.stringify(body) },
+      );
       closeForm(); setForm(emptyForm());
       setMessage(r.message || (wasEdit ? "Event updated" : "Event created"));
     } catch (e) { setError((e as Error).message); setBusy(false); return; }
@@ -521,7 +529,7 @@ function Calendar() {
     if (!window.confirm(`${warn} This can't be undone.`)) return;
     setBusy(true); setError(""); setMessage(""); setRefreshError("");
     try {
-      const r = await cal.removeEvent(String(e.event_id));
+      const r = await api<{ message?: string }>(`/calendar/events/${encodeURIComponent(String(e.event_id))}`, { method: "DELETE" });
       setMessage(r.message || "Event deleted");
       if (editingId !== null && String(editingId) === String(e.event_id)) closeForm();
     } catch (err) { setError((err as Error).message); setBusy(false); return; }
@@ -534,18 +542,21 @@ function Calendar() {
     if (!window.confirm(`Skip only the ${fmtDate(e.occurrence_date)} occurrence of "${e.title}"? The other repeats stay.`)) return;
     setBusy(true); setError(""); setMessage(""); setRefreshError("");
     try {
-      const r = await cal.skipOccurrence(String(e.event_id), e.occurrence_date);
+      const r = await api<{ message?: string }>(
+        `/calendar/events/${encodeURIComponent(String(e.event_id))}/occurrences/${encodeURIComponent(e.occurrence_date)}`,
+        { method: "DELETE" },
+      );
       setMessage(r.message || "Occurrence skipped");
     } catch (err) { setError((err as Error).message); setBusy(false); return; }
     await refreshAfter("Skipped");
     setBusy(false);
   }
 
-  // The .ics text is written in the browser (data/calendarRules.ts, the server's writer); save it as a file
-  async function download(make: () => Promise<IcsFile>, fallbackName: string) {
+  // The server sends the .ics text; save it as a file with the server's filename
+  async function download(path: string, fallbackName: string) {
     setBusy(true); setError(""); setMessage(""); setRefreshError("");
     try {
-      const r = await make();
+      const r = await api<IcsReply>(path);
       const blob = new Blob([r.ics], { type: r.content_type || "text/calendar" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -559,18 +570,40 @@ function Calendar() {
   }
 
   const rowKey = (e: CalEvent) => `${e.event_id}-${e.occurrence_date ?? e.start_time}`;
+  const managedMedication = (e: CalEvent) => !!e.source_medication_id;
   const dateType = form.allDay ? "date" : "datetime-local";
 
-  const meta = (e: CalEvent) => (
-    <>
-      <p>{when(e)}</p>
-      <p>
-        Category: {label(e.category)} · Status: {label(e.status)}
-        {e.location && <> · Location: {e.location}</>}
-        {e.provider_name && <> · Provider: {e.provider_name}</>}
-      </p>
-      {repeats(e) && <p>{repeatText(e)}</p>}
-    </>
+  const visibleEvents = events.filter(e => !hiddenCategories.includes(eventCategory(e)));
+  const visibleUpcoming = upcoming.filter(e => !hiddenCategories.includes(eventCategory(e)));
+
+  const eventDetails = (e: CalEvent) => (
+    <details className="calendar-event-details">
+      <summary><strong>{e.title}</strong> · {chipTime(e)}</summary>
+      <dl>
+        <dt>Date and time</dt><dd>{when(e)}</dd>
+        <dt>Category</dt><dd>{managedMedication(e) ? "Medication · planned dose" : label(e.category)}</dd>
+        <dt>Status</dt><dd>{label(e.status)}</dd>
+        {e.location && <><dt>Location</dt><dd>{e.location}</dd></>}
+        {e.provider_name && <><dt>Provider</dt><dd>{e.provider_name}</dd></>}
+        {repeats(e) && <><dt>Repeats</dt><dd>{repeatText(e)}</dd></>}
+        {e.description && <><dt>Notes or instructions</dt><dd>{e.description}</dd></>}
+      </dl>
+      <div className="med-actions">
+        {managedMedication(e) ? (
+          <Link className="secondary-button" to={`/medications?medication=${encodeURIComponent(String(e.source_medication_id))}`}>
+            Manage medication schedule
+          </Link>
+        ) : e.source_reminder_id ? (
+          <Link className="secondary-button" to={`/reminders?reminder=${encodeURIComponent(e.source_reminder_id)}`}>
+            Manage linked reminder
+          </Link>
+        ) : (
+          <button className="secondary-button" type="button" disabled={busy} onClick={() => openEdit(e.event_id)}>
+            {e.category === "reminder" ? "Edit reminder" : "Edit event"}
+          </button>
+        )}
+      </div>
+    </details>
   );
 
   return (
@@ -579,12 +612,28 @@ function Calendar() {
       <main className="page-container">
         <section className="page-heading">
           <h2>Calendar</h2>
-          <p>Keep your appointments, medicine times and other events in one place. Events can repeat.</p>
+          <p>Keep your appointments, medicine times and other events in one place. Events can repeat. Planned medication doses update from Medications and do not mark a dose as taken.</p>
         </section>
 
         {error && <p className="notice error" role="alert">{error}</p>}
         {message && !error && <p className="notice success" role="status">{message}</p>}
         {refreshError && <p className="notice error" role="alert">{refreshError}</p>}
+
+        <fieldset className="calendar-category-filters">
+          <legend>Show event categories</legend>
+          {CATEGORIES.map(category => (
+            <label key={category}>
+              <input type="checkbox" checked={!hiddenCategories.includes(category)} onChange={event => {
+                const checked = event.currentTarget.checked;
+                setHiddenCategories(hidden => checked ? hidden.filter(item => item !== category) : [...hidden, category]);
+              }} />
+              {CATEGORY_LABELS[category]}
+            </label>
+          ))}
+          {hiddenCategories.length > 0 && (
+            <button className="secondary-button" type="button" onClick={() => setHiddenCategories([])}>Show all</button>
+          )}
+        </fieldset>
 
         <section aria-labelledby="cal-month" className="mg-section">
           <div className="mg-head">
@@ -616,7 +665,7 @@ function Calendar() {
                   {list.length > 0 && <span className="mg-count">{plural(list.length, "event")}</span>}
                   <span className="mg-chips">
                     {list.slice(0, 3).map((e) => (
-                      <span key={rowKey(e)} className="mg-chip">
+                      <span key={rowKey(e)} className="mg-chip" data-category={e.category}>
                         <span className="mg-chip-main">{chipTime(e)} {e.title}</span>
                         <span className="mg-chip-meta">{label(e.category)}, {label(e.status)}</span>
                       </span>
@@ -631,22 +680,13 @@ function Calendar() {
           {selectedDay && gridList.includes(selectedDay) && (
             <section className="mg-panel" role="region" aria-labelledby="cal-day-heading">
               <h4 id="cal-day-heading">{dayName(selectedDay)}, {selectedDay.slice(0, 4)}</h4>
-              {(eventsByDay.get(selectedDay) ?? []).length === 0 ? <p>No events on this day.</p> : (
+              {(eventsByDay.get(selectedDay) ?? []).length === 0 ? <p>No visible events on this day.</p> : (
                 <div className="med-list">
                   {(eventsByDay.get(selectedDay) ?? []).map((e) => (
                     <article key={rowKey(e)} className="med-card">
-                      <h5 className="mg-event-title">{e.title}</h5>
-                      <p>{e.all_day ? allDayText(e) : e.end_time && localDate(new Date(e.end_time)) !== localDate(new Date(e.start_time)) ? when(e) : `${fmtTime(e.start_time)}${e.end_time ? ` to ${fmtTime(e.end_time)}` : ""}`}</p>
-                      <p>
-                        Category: {label(e.category)} · Status: {label(e.status)}
-                        {e.location && <> · Location: {e.location}</>}
-                        {e.provider_name && <> · Provider: {e.provider_name}</>}
-                      </p>
-                      {repeats(e) && <p>{repeatText(e)}</p>}
-                      {e.description && <p>Notes: {e.description}</p>}
+                      {eventDetails(e)}
                       <div className="med-actions">
-                        <button className="secondary-button" type="button" disabled={busy} onClick={() => openEdit(e.event_id)}>Edit</button>
-                        {repeats(e) && e.occurrence_date && (
+                        {!e.source_reminder_id && repeats(e) && e.occurrence_date && (
                           <button className="secondary-button" type="button" disabled={busy} onClick={() => skipOccurrence(e)}>Skip this occurrence</button>
                         )}
                       </div>
@@ -661,12 +701,12 @@ function Calendar() {
         <section aria-labelledby="cal-upcoming" className="disp-section">
           <h3 id="cal-upcoming">Upcoming</h3>
           {upcomingError && <p className="notice error" role="alert">{upcomingError}</p>}
-          {loading ? <p role="status">Loading…</p> : upcoming.length === 0 && !upcomingError ? (
-            <p>Nothing coming up.</p>
+          {loading ? <p role="status">Loading…</p> : visibleUpcoming.length === 0 && !upcomingError ? (
+            <p>{hiddenCategories.length ? "No upcoming events match the visible categories." : "Nothing coming up."}</p>
           ) : (
             <ul>
-              {upcoming.map((e) => (
-                <li key={rowKey(e)}><strong>{e.title}</strong> — {when(e)} ({label(e.category)})</li>
+              {visibleUpcoming.map((e) => (
+                <li key={rowKey(e)}>{eventDetails(e)}</li>
               ))}
             </ul>
           )}
@@ -676,7 +716,7 @@ function Calendar() {
           <div className="med-toolbar">
             <h3 id="cal-events">Events</h3>
             <div>
-              <button className="secondary-button" type="button" disabled={busy} onClick={() => download(() => cal.calendarIcs(), "calendar.ics")}>
+              <button className="secondary-button" type="button" disabled={busy} onClick={() => download("/calendar/ics", "calendar.ics")}>
                 Download whole calendar (.ics)
               </button>{" "}
               <button className="primary-button" type="button" disabled={busy} onClick={() => { if (formOpen) closeForm(); else openNew(); }}>
@@ -768,31 +808,24 @@ function Calendar() {
             </label>
           </div>
 
-          {loading ? <p role="status">Loading…</p> : events.length === 0 ? (
-            <p>No events in these dates.</p>
+          {loading ? <p role="status">Loading…</p> : visibleEvents.length === 0 ? (
+            <p>{hiddenCategories.length ? "No events in these dates match the visible categories." : "No events in these dates."}</p>
           ) : (
             <div className="med-list">
-              {events.map((e) => (
+              {visibleEvents.map((e) => (
                 <article key={rowKey(e)} className="med-card">
-                  <div className="med-main">
-                    <div>
-                      <h3>{e.title}</h3>
-                      {meta(e)}
-                      {e.description && <p>Notes: {e.description}</p>}
-                    </div>
-                  </div>
+                  {eventDetails(e)}
                   <div className="med-actions">
-                    <button className="secondary-button" type="button" disabled={busy} onClick={() => openEdit(e.event_id)}>Edit</button>
-                    {repeats(e) && e.occurrence_date && (
+                    {!e.source_reminder_id && repeats(e) && e.occurrence_date && (
                       <button className="secondary-button" type="button" disabled={busy} onClick={() => skipOccurrence(e)}>
                         Skip this one ({fmtDate(e.occurrence_date)})
                       </button>
                     )}
-                    <button className="secondary-button" type="button" disabled={busy}
-                      onClick={() => download(() => cal.eventIcs(String(e.event_id)), `event-${e.event_id}.ics`)}>
+                    {!managedMedication(e) && <><button className="secondary-button" type="button" disabled={busy}
+                      onClick={() => download(`/calendar/events/${encodeURIComponent(String(e.event_id))}/ics`, `event-${e.event_id}.ics`)}>
                       Download .ics
                     </button>
-                    <button className="text-button med-link danger" type="button" disabled={busy} onClick={() => removeEvent(e)}>Delete event</button>
+                    {!e.source_reminder_id && <button className="text-button med-link danger" type="button" disabled={busy} onClick={() => removeEvent(e)}>Delete event</button>}</>}
                   </div>
                 </article>
               ))}

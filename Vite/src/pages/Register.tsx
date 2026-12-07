@@ -1,14 +1,10 @@
 import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import Parse from "../parse";
-import PasswordInput from "../components/PasswordInput";
-import { checkPassword } from "../password";
-import { MIN_AGE } from "../legal";
+import { api } from "../api";
 
-// The password rules are in password.ts (the server enforces the same ones: Parse/cloud/lib/password.js)
-// Sign-up is Parse's own signUp. The server (beforeSave on users, Parse/cloud/lib/auth.js) checks it again, makes every
-// account a patient, records the terms, allows 10 sign-ups an hour per device, and ends the session signUp returns:
-// the new account logs in on the login page with the emailed code.
+// Matches the checks in POST /api/register (Node/2FAapi.js)
+const MIN_PASSWORD = 8;
+const MAX_PASSWORD = 72; // bcrypt ignores anything past 72 bytes
 
 function Register() {
   const navigate = useNavigate();
@@ -19,7 +15,6 @@ function Register() {
     password: "",
     confirmPassword: "",
   });
-  const [agreed, setAgreed] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -31,14 +26,15 @@ function Register() {
   function validate(): string {
     if (!formData.name.trim()) return "Please enter your full name.";
     if (!formData.email.trim()) return "Please enter your email address.";
-    if (!checkPassword(formData.password, { email: formData.email, name: formData.name }).ok)
-      return "Please choose a stronger password. The checklist under the password box shows what is missing.";
+    if (formData.password.length < MIN_PASSWORD)
+      return `Password must be at least ${MIN_PASSWORD} characters.`;
+    if (new TextEncoder().encode(formData.password).length > MAX_PASSWORD)
+      return `Password must be ${MAX_PASSWORD} characters or fewer.`;
     if (formData.password !== formData.confirmPassword) return "Passwords do not match.";
-    if (!agreed) return `Please agree to the Terms of Service, Privacy Policy and Medical Disclaimer, and confirm you are ${MIN_AGE} or older.`;
     return "";
   }
 
-  async function handleRegister(event: React.FormEvent<HTMLFormElement>) {
+  async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
 
     const problem = validate();
@@ -49,25 +45,21 @@ function Register() {
 
     setBusy(true);
     setError("");
-    if (Parse.User.current()) {
-      await Parse.User.logOut().catch(() => {});
-    }
     try {
-      const user = new Parse.User();
-      user.set("name", formData.name.trim());
-      user.set("username", formData.email.trim().toLowerCase());
-      user.set("email", formData.email.trim().toLowerCase());
-      user.set("password", formData.password);
-      user.set("accepted_terms", true);
-      await user.signUp();
-      // the server has already ended the session signUp returned; forget it here too
-      await Parse.User.logOut().catch(() => {});
-      // Send them to the login page with their email filled in ("Account created. Log in to continue.")
+      await api("/register", {
+        method: "POST",
+        body: JSON.stringify({
+          name: formData.name.trim(),
+          email: formData.email.trim(),
+          password: formData.password,
+        }),
+      });
+      // Send them to the login page with their email filled in
       navigate("/", {
         state: { registeredEmail: formData.email.trim().toLowerCase() },
       });
-    } catch (error) {
-      setError((error as Error).message);
+    } catch (err) {
+      setError((err as Error).message);
     } finally {
       setBusy(false);
     }
@@ -84,7 +76,7 @@ function Register() {
 
         {error && <p role="alert" className="notice error">{error}</p>}
 
-        <form onSubmit={handleRegister} noValidate>
+        <form onSubmit={handleSubmit} noValidate>
           <div className="form-group">
             <label htmlFor="name">Full Name</label>
             <input
@@ -113,20 +105,39 @@ function Register() {
             />
           </div>
 
-          <PasswordInput id="password" label="Password" value={formData.password} autoComplete="new-password" meter
-            who={{ email: formData.email, name: formData.name }} onChange={(v) => setFormData((d) => ({ ...d, password: v }))} />
-          <small className="form-hint">A passphrase of several words works well, e.g. three or four unrelated words. Use a password you don't use anywhere else.</small>
+          <div className="form-group">
+            <label htmlFor="password">Password</label>
+            <input
+              id="password"
+              name="password"
+              type="password"
+              autoComplete="new-password"
+              placeholder={`At least ${MIN_PASSWORD} characters`}
+              value={formData.password}
+              onChange={handleChange}
+              aria-describedby="password-hint"
+            />
+            <small id="password-hint" className="form-hint">
+              Use {MIN_PASSWORD}+ characters. A passphrase works well.
+            </small>
+          </div>
 
-          <PasswordInput id="confirmPassword" label="Confirm Password" value={formData.confirmPassword} autoComplete="new-password"
-            placeholder="Re-enter your password" onChange={(v) => setFormData((d) => ({ ...d, confirmPassword: v }))} />
-          {passwordsMismatch && (
-            <small className="form-hint form-hint-error">Passwords do not match.</small>
-          )}
-
-          <label className="check-row">
-            <input type="checkbox" checked={agreed} onChange={(e) => setAgreed(e.target.checked)} />
-            <span>I am {MIN_AGE} or older and I agree to the <Link to="/terms" target="_blank">Terms of Service</Link>, <Link to="/privacy" target="_blank">Privacy Policy</Link> and <Link to="/disclaimer" target="_blank">Medical Disclaimer</Link>. I understand this is not medical advice and not for emergencies.</span>
-          </label>
+          <div className="form-group">
+            <label htmlFor="confirmPassword">Confirm Password</label>
+            <input
+              id="confirmPassword"
+              name="confirmPassword"
+              type="password"
+              autoComplete="new-password"
+              placeholder="Re-enter your password"
+              value={formData.confirmPassword}
+              onChange={handleChange}
+              aria-invalid={passwordsMismatch}
+            />
+            {passwordsMismatch && (
+              <small className="form-hint form-hint-error">Passwords do not match.</small>
+            )}
+          </div>
 
           <button className="primary-button full-width" type="submit" disabled={busy}>
             {busy ? "Creating account…" : "Create Account"}

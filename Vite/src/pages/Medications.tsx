@@ -2,30 +2,35 @@ import { useEffect, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import AlertBanner from "../components/AlertBanner";
 import NavigationBar from "../components/NavigationBar";
-import MedicalNotice from "../components/MedicalNotice";
 import { api, localDate } from "../api";
-import {
-  listMedications, medicationSummary, getHistory, addMedication as saveMedication, updateMedication, deleteMedication,
-  logDose as saveDose, addRefill as saveRefill,
-} from "../data/medications";
-import { acknowledgeAlert, listAlerts } from "../data/safety";
-import type { Med, Dose, Refill, Summary, NewMedication } from "../data/medications";
 
 // Medication inventory: what the patient takes and how many pills they have.
-// The page talks to Parse directly through data/medications.ts (Cloud Code guards every request).
-//   "Took dose"  -> a new DoseLog (the server subtracts the dose from the count)
-//   "Add refill" -> a new Refill  (the server adds to the count)
-// The low-stock check and run-out estimate are in data/medicationMath.ts.
-// Safety: listAlerts() (data/safety.ts) has the server re-check every medication against the allergies
-// on the Health History form and against each other (POST /api/safety/recheck), then reads the warnings
-// with the Parse SDK; acknowledging one is a Parse SDK edit. POST /api/safety/check runs the same check
+//   "Took dose"  -> POST /api/medications/:id/doses   (subtracts the dose from the count)
+//   "Add refill" -> POST /api/medications/:id/refills (adds to the count)
+// The server does the counting, low-stock check and run-out estimate.
+// Safety: GET /api/safety/alerts checks every medication against the allergies on the
+// Health History form and against each other; POST /api/safety/check runs the same check
 // on a new medication before it is saved.
 
+type Med = {
+  medication_id: number; medication_name: string; brand_name: string | null;
+  medication_type: "prescription" | "non_prescription";
+  strength: string | null; strength_unit: string | null; dosage_form: string | null;
+  dose_amount: string; dose_unit: string; frequency: string;
+  schedule_times: string[] | null; time_zone: string | null; start_date: string | null; end_date: string | null;
+  instructions: string | null; purpose: string | null; pharmacy_name: string | null;
+  status: "active" | "paused" | "completed" | "discontinued";
+  quantity_on_hand: string; refill_threshold: string | null; refills_remaining: number | null;
+  last_refill_date: string | null;
+  days_supply: number | null; estimated_run_out_date: string | null; low_stock: boolean;
+};
+type Dose = { dose_log_id: number; taken_at: string; dose_status: string; quantity: string };
+type Refill = { refill_id: number; refill_date: string; quantity_added: string; pharmacy_name: string | null };
 type SafetyWarning = {
   alert_type: "allergy" | "cross_reactivity" | "interaction" | "duplicate_therapy";
   severity: "major" | "moderate" | "minor"; title: string; message: string; advice: string;
 };
-type SafetyAlert = SafetyWarning & { alert_id: string; acknowledged_at: string | null; acknowledged_note: string | null };
+type SafetyAlert = SafetyWarning & { alert_id: number; acknowledged_at: string | null; acknowledged_note: string | null };
 const SEVERITY_LABEL = { major: "Serious", moderate: "Caution", minor: "Low risk" } as const;
 const TYPE_LABEL = { allergy: "Allergy", cross_reactivity: "Possible allergy", interaction: "Interaction", duplicate_therapy: "Doubling up" } as const;
 
@@ -43,6 +48,7 @@ function WarningBox({ w, children }: { w: SafetyWarning; children?: React.ReactN
     </div>
   );
 }
+type Summary = { active_count: number; needs_refill: { medication_id: number }[]; overall_adherence_7_day_pct: number | null };
 
 const FREQUENCIES: [string, string][] = [
   ["once_daily", "Once a day"], ["twice_daily", "Twice a day"], ["three_times_daily", "3 times a day"],
@@ -53,26 +59,15 @@ const FORMS = ["tablet", "capsule", "liquid", "injection", "inhaler", "patch", "
 const ALWAYS = "Don't stop or change a medicine on your own.";
 const freqLabel = (f: string) => FREQUENCIES.find(([k]) => k === f)?.[1] ?? f;
 const n = (v: string | number | null | undefined) => (v == null || v === "" ? "" : String(Number(v)));
-const plural = (count: string | number, unit: string) => `${n(count)} ${unit}${Number(count) === 1 ? "" : "s"}`;
+const plural = (count: string, unit: string) => `${n(count)} ${unit}${Number(count) === 1 ? "" : "s"}`;
 
 const emptyNew = {
   medication_type: "prescription" as "prescription" | "non_prescription",
   medication_name: "", strength: "", strength_unit: "mg", dosage_form: "tablet",
   dose_amount: "1", dose_unit: "tablet", frequency: "once_daily",
   quantity_on_hand: "", refill_threshold: "7", refills_remaining: "", pharmacy_name: "",
-  purpose: "", instructions: "", start_date: localDate(),
+  purpose: "", instructions: "", start_date: localDate(), end_date: "", schedule_times: "",
 };
-
-// safety warnings are extra: if that module isn't installed, the page still works
-const loadAlerts = () => listAlerts().then((r): SafetyAlert[] => r.alerts).catch(() => [] as SafetyAlert[]);
-// (the version and note about the built-in warning list are fixed text on the page; the server sends the same text in `reference`)
-
-// the list, the summary (built from the list) and the safety alerts
-async function fetchAll() {
-  const [list, al] = await Promise.all([listMedications(), loadAlerts()]);
-  const sum = await medicationSummary(list);
-  return { list, sum, al };
-}
 
 function Medications() {
   const navigate = useNavigate();
@@ -80,15 +75,16 @@ function Medications() {
   // opens the add form with that type, and goes back to the form after saving.
   const [params] = useSearchParams();
   const startType = params.get("add") === "non_prescription" ? "non_prescription" : "prescription";
+  const linkedMedication = params.get("medication");
   const fromRecords = params.get("from") === "records";
   const [meds, setMeds] = useState<Med[]>([]);
   const [summary, setSummary] = useState<Summary | null>(null);
   const [show, setShow] = useState<"active" | "all">("active");
   const [adding, setAdding] = useState(params.has("add"));
-  const [draft, setDraft] = useState<typeof emptyNew>({ ...emptyNew, medication_type: startType });
-  const [refillFor, setRefillFor] = useState<string | null>(null);
+  const [draft, setDraft] = useState({ ...emptyNew, medication_type: startType });
+  const [refillFor, setRefillFor] = useState<number | null>(null);
   const [refillQty, setRefillQty] = useState("");
-  const [historyFor, setHistoryFor] = useState<string | null>(null);
+  const [historyFor, setHistoryFor] = useState<number | null>(null);
   const [history, setHistory] = useState<{ doses: Dose[]; refills: Refill[] }>({ doses: [], refills: [] });
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -98,14 +94,21 @@ function Medications() {
   const [showAcked, setShowAcked] = useState(false);
   const [checkWarnings, setCheckWarnings] = useState<SafetyWarning[] | null>(null);
 
+  // safety warnings are extra: if that module isn't installed, the page still works
+  const loadAlerts = () => api<{ alerts: SafetyAlert[] }>("/safety/alerts").then((r) => r.alerts).catch(() => [] as SafetyAlert[]);
+
   async function load() {
-    const { list, sum, al } = await fetchAll();
-    setMeds(list); setSummary(sum); setAlerts(al);
+    const [list, sum, al] = await Promise.all([
+      api<{ medications: Med[] }>("/medications"),
+      api<Summary>("/medications/summary"),
+      loadAlerts(),
+    ]);
+    setMeds(list.medications); setSummary(sum); setAlerts(al);
   }
 
   useEffect(() => {
-    fetchAll()
-      .then(({ list, sum, al }) => { setMeds(list); setSummary(sum); setAlerts(al); })
+    Promise.all([api<{ medications: Med[] }>("/medications"), api<Summary>("/medications/summary"), loadAlerts()])
+      .then(([list, sum, al]) => { setMeds(list.medications); setSummary(sum); setAlerts(al); })
       .catch((e) => setError((e as Error).message))
       .finally(() => setLoading(false));
   }, []);
@@ -125,9 +128,11 @@ function Medications() {
     event.preventDefault();
     if (!draft.medication_name.trim()) { setError("Enter the medication name."); return; }
     if (draft.quantity_on_hand === "" || Number(draft.quantity_on_hand) < 0) { setError("Enter how many you have on hand (0 or more)."); return; }
-    const body: NewMedication = {
+    const body: Record<string, unknown> = {
       medication_name: draft.medication_name.trim(), medication_type: draft.medication_type, dosage_form: draft.dosage_form,
       dose_amount: Number(draft.dose_amount), dose_unit: draft.dose_unit.trim() || draft.dosage_form,
+      schedule_times: draft.schedule_times.split(",").map(t => t.trim()).filter(Boolean),
+      time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone, end_date: draft.end_date || null,
       frequency: draft.frequency, quantity_on_hand: Number(draft.quantity_on_hand), start_date: draft.start_date,
     };
     if (draft.strength) { body.strength = Number(draft.strength); body.strength_unit = draft.strength_unit; }
@@ -143,7 +148,7 @@ function Medications() {
         }).catch(() => ({ warnings: [] as SafetyWarning[] }));
         if (check.warnings.length) { setCheckWarnings(check.warnings); return; }
       }
-      await saveMedication(body);
+      await api("/medications", { method: "POST", body: JSON.stringify(body) });
       if (fromRecords) {
         navigate("/medical-records", { state: { addedMedication: body.medication_name } });
         return;
@@ -154,13 +159,15 @@ function Medications() {
   }
 
   const acknowledge = (a: SafetyAlert, acknowledged: boolean) => act(async () => {
-    await acknowledgeAlert(a.alert_id, acknowledged);
+    await api(`/safety/alerts/${a.alert_id}/acknowledge`, { method: "POST", body: JSON.stringify({ acknowledged }) });
   });
 
   const logDose = (m: Med, status: "taken" | "skipped") => act(async () => {
-    const r = await saveDose(m, status);
+    const r = await api<{ inventory_warning?: string; medication: Med }>(`/medications/${m.medication_id}/doses`, {
+      method: "POST", body: JSON.stringify({ dose_status: status }),
+    });
     if (historyFor === m.medication_id) await openHistory(m.medication_id, true);
-    if (r.inventoryWarning) return r.inventoryWarning;
+    if (r.inventory_warning) return r.inventory_warning;
     return status === "taken"
       ? `Logged a dose of ${m.medication_name}. ${plural(r.medication.quantity_on_hand, m.dose_unit)} left.`
       : `Marked a skipped dose of ${m.medication_name}.`;
@@ -171,34 +178,55 @@ function Medications() {
     const qty = Number(refillQty);
     if (!(qty > 0)) { setError("Enter how many you picked up."); return; }
     act(async () => {
-      const r = await saveRefill(m, qty);
+      const r = await api<{ refill_warning?: string; medication: Med }>(`/medications/${m.medication_id}/refills`, {
+        method: "POST", body: JSON.stringify({ quantity_added: qty }),
+      });
       setRefillFor(null); setRefillQty("");
       if (historyFor === m.medication_id) await openHistory(m.medication_id, true);
       return `Added ${plural(String(qty), m.dose_unit)}. Now ${plural(r.medication.quantity_on_hand, m.dose_unit)} on hand.`
-        + (r.refillWarning ? ` ${r.refillWarning}` : "");
+        + (r.refill_warning ? ` ${r.refill_warning}` : "");
     });
   }
 
+  const [scheduleFor, setScheduleFor] = useState<number | null>(null);
+  const [schedule, setSchedule] = useState({ times: "", frequency: "once_daily", start: "", end: "", zone: "" });
+  const saveSchedule = (m: Med) => act(async () => {
+    await api(`/medications/${m.medication_id}`, { method: "PUT", body: JSON.stringify({
+      schedule_times: schedule.times.split(",").map(t => t.trim()).filter(Boolean), frequency: schedule.frequency,
+      start_date: schedule.start || null, end_date: schedule.end || null, time_zone: schedule.zone,
+    }) });
+    setScheduleFor(null); return "Schedule saved. Future planned doses will update in Calendar.";
+  });
   const setStatus = (m: Med, status: Med["status"]) => act(async () => {
-    await updateMedication(m.medication_id, { status });
+    await api(`/medications/${m.medication_id}`, { method: "PUT", body: JSON.stringify({ status }) });
     return `${m.medication_name} is now ${status}.`;
   });
 
   const remove = (m: Med) => {
     if (!window.confirm(`Delete ${m.medication_name} and its dose history?`)) return;
     act(async () => {
-      await deleteMedication(m.medication_id);
+      await api(`/medications/${m.medication_id}`, { method: "DELETE" });
       return `${m.medication_name} deleted.`;
     });
   };
 
-  async function openHistory(id: string, keepOpen = false) {
+  async function openHistory(id: number, keepOpen = false) {
     if (historyFor === id && !keepOpen) { setHistoryFor(null); return; }
-    setHistory(await getHistory(id));
+    const r = await api<{ recent_doses: Dose[]; refills: Refill[] }>(`/medications/${id}`);
+    setHistory({ doses: r.recent_doses, refills: r.refills });
     setHistoryFor(id);
   }
 
-  const shown = show === "active" ? meds.filter((m) => m.status === "active" || m.status === "paused") : meds;
+  const shown = show === "active"
+    ? meds.filter(m => m.status === "active" || m.status === "paused" || String(m.medication_id) === linkedMedication)
+    : meds;
+
+  useEffect(() => {
+    if (loading || !linkedMedication) return;
+    const card = document.getElementById(`medication-${linkedMedication}`);
+    card?.scrollIntoView({ block: "center" });
+    card?.focus({ preventScroll: true });
+  }, [loading, linkedMedication]);
   const set = (k: keyof typeof emptyNew) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => {
     if (k === "medication_name") setCheckWarnings(null);   // a different medicine needs a new check
     setDraft((d) => ({ ...d, [k]: e.target.value }));
@@ -216,7 +244,6 @@ function Medications() {
           <h2>Medications</h2>
           <p>Track what you take, how many you have left, and when to refill.</p>
         </section>
-        <MedicalNotice kind="warnings" />
 
         {summary && (
           <div className="med-stats">
@@ -238,7 +265,6 @@ function Medications() {
           <section className="safety-panel" aria-labelledby="safety-heading">
             <h3 id="safety-heading">Safety warnings {openAlerts.length > 0 && <span className="safety-count">{openAlerts.length}</span>}</h3>
             <p className="form-hint">Checked against the allergies on your Health History form and your other medicines (common drugs only). {ALWAYS}</p>
-            <p className="form-hint">Warning list version 2026-10-25. It covers a short list of common medicines, is updated by hand and may be out of date. No warning does not mean a medicine is safe for you. Ask your pharmacist or doctor.</p>
             {openAlerts.length === 0 && <p>You've reviewed every warning.</p>}
             {openAlerts.map((a) => (
               <WarningBox key={a.alert_id} w={a}>
@@ -312,6 +338,9 @@ function Medications() {
               <label>Pharmacy<input value={draft.pharmacy_name} onChange={set("pharmacy_name")} /></label>
               <label>What it's for<input value={draft.purpose} onChange={set("purpose")} /></label>
               <label className="med-wide">Instructions<input value={draft.instructions} onChange={set("instructions")} placeholder="e.g. take with food" /></label>
+              <label>Dose times (24-hour, comma separated)<input value={draft.schedule_times} onChange={set("schedule_times")} placeholder="08:00, 20:00" />
+                <small>Enter your prescribed times to show planned doses in Calendar. As-needed and Other schedules are not generated.</small></label>
+              <label>End date (optional)<input type="date" value={draft.end_date} onChange={set("end_date")} /></label>
               <label>Started<input type="date" value={draft.start_date} onChange={set("start_date")} /></label>
             </div>
             {checkWarnings && (
@@ -339,10 +368,10 @@ function Medications() {
               const active = m.status === "active";
               const stopped = m.status === "completed" || m.status === "discontinued";
               return (
-                <article key={m.medication_id} className={`med-card ${m.low_stock ? "low" : ""} ${!active ? "inactive" : ""}`}>
+                <article key={m.medication_id} id={`medication-${m.medication_id}`} tabIndex={-1} className={`med-card ${m.low_stock ? "low" : ""} ${!active ? "inactive" : ""}`}>
                   <div className="med-main">
                     <div>
-                      <h3>{m.medication_name}{m.strength != null && <span className="med-strength"> {n(m.strength)} {m.strength_unit}</span>}</h3>
+                      <h3>{m.medication_name}{m.strength && <span className="med-strength"> {n(m.strength)} {m.strength_unit}</span>}</h3>
                       <p>{plural(m.dose_amount, m.dose_unit)} · {freqLabel(m.frequency)}{m.purpose && <> · for {m.purpose}</>}</p>
                       {m.instructions && <p className="shared-sub">{m.instructions}</p>}
                       <span className="med-badge type">{m.medication_type === "non_prescription" ? "Non-prescription" : "Prescription"}</span>
@@ -404,6 +433,20 @@ function Medications() {
                   )}
 
                   <div className="med-manage">
+                    <button type="button" className="secondary-button" disabled={busy} onClick={() => {
+                      setScheduleFor(m.medication_id); setSchedule({ times: (m.schedule_times || []).join(", "), frequency: m.frequency,
+                        start: m.start_date || localDate(), end: m.end_date || "", zone: m.time_zone || Intl.DateTimeFormat().resolvedOptions().timeZone });
+                    }}>Edit calendar schedule</button>
+                    {scheduleFor === m.medication_id && <form className="med-add-grid" onSubmit={e => { e.preventDefault(); saveSchedule(m); }}>
+                      <label>Frequency<select value={schedule.frequency} onChange={e => setSchedule({ ...schedule, frequency: e.target.value })}>{FREQUENCIES.map(([k,v]) => <option key={k} value={k}>{v}</option>)}</select></label>
+                      <label>Dose times (24-hour, comma separated)<input value={schedule.times} placeholder="08:00, 20:00" onChange={e => setSchedule({ ...schedule, times: e.target.value })} /></label>
+                      <label>Start date<input required type="date" value={schedule.start} onChange={e => setSchedule({ ...schedule, start: e.target.value })} /></label>
+                      <label>End date<input type="date" value={schedule.end} onChange={e => setSchedule({ ...schedule, end: e.target.value })} /></label>
+                      <label>Schedule time zone<input required value={schedule.zone} onChange={e => setSchedule({ ...schedule, zone: e.target.value })} /></label>
+                      <p>Planned doses follow these prescribed times. Taken and skipped doses remain in your history. As-needed and Other schedules do not generate calendar entries.</p>
+                      <button type="submit" disabled={busy} className="primary-button">Save schedule</button>
+                      <button type="button" className="secondary-button" onClick={() => setScheduleFor(null)}>Cancel</button>
+                    </form>}
                     {m.status === "active" && <button className="text-button med-link" type="button" disabled={busy} onClick={() => setStatus(m, "paused")}>Pause</button>}
                     {m.status === "paused" && <button className="text-button med-link" type="button" disabled={busy} onClick={() => setStatus(m, "active")}>Resume</button>}
                     {!stopped && <button className="text-button med-link" type="button" disabled={busy} onClick={() => setStatus(m, "discontinued")}>Stop taking</button>}

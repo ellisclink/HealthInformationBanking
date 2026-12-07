@@ -1,7 +1,5 @@
 import { useEffect, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
-import PasswordInput from "../components/PasswordInput";
-import { checkPassword } from "../password";
 import { api, dashboardPath, isLoggedIn, type Role } from '../api';
 import Parse from '../parse';
 
@@ -36,12 +34,6 @@ function Login() {
     setMode(next); setError(""); setNotice(message);
   }
 
-  // Forget every password and code typed on this page. Called whenever they're no longer needed, so they don't sit in
-  // the page's memory: after logging in, when a login is abandoned or has to start over, and after a reset.
-  function forgetSecrets() {
-    setPassword(""); setCode(""); setResetCode(""); setNewPassword(""); setConfirmPassword("");
-  }
-
   async function handleLogin(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     // (used alert() before; errors now show inline like everything else)
@@ -57,35 +49,17 @@ function Login() {
   async function handleVerify(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault(); setBusy(true); setError("");
     try {
-      // The server says which kind of account this is (every account is a patient).
-      // There's no "Account Type" dropdown: the role is never picked by the user.
+      // The server says which kind of account this is. There's no "Account Type"
+      // dropdown anymore: picking "Physician" used to be all it took to get in as one.
       const data = await api<{ role: Role; name: string }>('/verify-2fa', {
         method: 'POST', body: JSON.stringify({ email: email.trim(), code: code.trim() }),
       });
       // The code was right, so Parse now lets this email + password log in
       // (the beforeLogin check in Parse/cloud/lib/auth.js refuses it otherwise).
-      try {
-        await Parse.User.logIn(email.trim().toLowerCase(), password);
-      } catch {
-        // The code was right but Parse refused the login, which happens when more than 5 minutes passed after the code
-        forgetSecrets();
-        switchMode("login");
-        setError("That took too long. Please log in again.");
-        return;
-      }
-      forgetSecrets();
+      await Parse.User.logIn(email.trim().toLowerCase(), password);
+      setPassword("");
       navigate(dashboardPath(data.role));
-    } catch (err) {
-      const message = (err as Error).message;
-      // The code is used up (expired, or too many wrong tries): start over from the password, and forget it here
-      if (/log in again/i.test(message)) {
-        forgetSecrets();
-        switchMode("login");
-      } else {
-        setCode("");
-      }
-      setError(message);
-    }
+    } catch (err) { setError((err as Error).message); }
     finally { setBusy(false); }
   }
 
@@ -104,14 +78,14 @@ function Login() {
   async function handleReset(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!resetCode.trim()) { setError("Enter the reset code from your email."); return; }
-    if (!checkPassword(newPassword, { email }).ok) { setError("Please choose a stronger password. The checklist shows what is missing."); return; }
+    if (newPassword.length < 8) { setError("Password must be at least 8 characters."); return; }
     if (newPassword !== confirmPassword) { setError("Passwords do not match."); return; }
     setBusy(true); setError("");
     try {
       const data = await api<{ message: string }>('/reset', {
         method: 'POST', body: JSON.stringify({ code: resetCode.trim(), newPassword }),
       });
-      forgetSecrets();
+      setPassword("");
       switchMode("login", data.message);
     } catch (err) { setError((err as Error).message); }
     finally { setBusy(false); }
@@ -135,7 +109,7 @@ function Login() {
                 value={code} onChange={e => setCode(e.target.value.replace(/\D/g, ""))} />
             </div>
             <button className="primary-button full-width" disabled={busy}>{busy ? "Verifying…" : "Verify and log in"}</button>
-            <button type="button" className="text-button" onClick={() => { forgetSecrets(); switchMode("login"); }}>Back</button>
+            <button type="button" className="text-button" onClick={() => { setCode(""); switchMode("login"); }}>Back</button>
           </form>
         )}
 
@@ -147,13 +121,17 @@ function Login() {
                 value={email} onChange={e => setEmail(e.target.value)} />
             </div>
 
-            <PasswordInput id="password" label="Password" value={password} onChange={setPassword} autoComplete="current-password" placeholder="Enter your password" />
+            <div className="form-group">
+              <label htmlFor="password">Password</label>
+              <input id="password" name="password" type="password" autoComplete="current-password"
+                placeholder="Enter your password" value={password} onChange={e => setPassword(e.target.value)} />
+            </div>
 
             <button className="primary-button full-width" type="submit" disabled={busy}>
               {busy ? 'Signing in…' : 'Log In'}
             </button>
 
-            <button className="text-button" type="button" onClick={() => { forgetSecrets(); switchMode("forgot"); }}>
+            <button className="text-button" type="button" onClick={() => switchMode("forgot")}>
               Forgot Password?
             </button>
           </form>
@@ -179,9 +157,16 @@ function Login() {
               <label htmlFor="reset-code">Reset code</label>
               <input id="reset-code" autoComplete="one-time-code" value={resetCode} onChange={e => setResetCode(e.target.value)} />
             </div>
-            <PasswordInput id="new-password" label="New password" value={newPassword} onChange={setNewPassword} autoComplete="new-password" meter who={{ email }} />
-            <PasswordInput id="confirm-new-password" label="Confirm new password" value={confirmPassword} onChange={setConfirmPassword} autoComplete="new-password" />
-            {confirmPassword.length > 0 && newPassword !== confirmPassword && <small className="form-hint form-hint-error">Passwords do not match.</small>}
+            <div className="form-group">
+              <label htmlFor="new-password">New password</label>
+              <input id="new-password" type="password" autoComplete="new-password" placeholder="At least 8 characters"
+                value={newPassword} onChange={e => setNewPassword(e.target.value)} />
+            </div>
+            <div className="form-group">
+              <label htmlFor="confirm-new-password">Confirm new password</label>
+              <input id="confirm-new-password" type="password" autoComplete="new-password"
+                value={confirmPassword} onChange={e => setConfirmPassword(e.target.value)} />
+            </div>
             <button className="primary-button full-width" disabled={busy}>{busy ? "Saving…" : "Reset password"}</button>
             <button type="button" className="text-button" onClick={() => switchMode("forgot")}>Send a new code</button>
           </form>
