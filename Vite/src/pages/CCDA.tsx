@@ -820,7 +820,7 @@ function JsonNode({ name, value, isLast = true }: JsonNodeProps) {
 export default function App() {
   Parse.initialize(PARSE_APP_ID, PARSE_JS_KEY);
   Parse.serverURL = PARSE_SERVER_URL;
-  Parse.setAsyncStorage(window.localStorage);
+  Parse.setAsyncStorage(window.sessionStorage);
 
   const [xmlText, setXmlText] = useState<string>('');
   const [fileName, setFileName] = useState<string>('No file selected');
