@@ -38,7 +38,7 @@ export type Me = {
 // already expired). Parse.User.logOut() would ask the server again and get an error.
 export function clearSession() {
   const done = Parse.CoreManager.getUserController().removeUserFromDisk();
-  localStorage.removeItem('userRole'); // left over from the old dropdown
+  sessionStorage.removeItem('userRole'); // left over from the old dropdown
   return done;
 }
 export async function logout() {
