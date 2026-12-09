@@ -260,17 +260,6 @@ export interface ToastNotification {
 
 const PARSE_CLASS_NAME = 'ccda_object';
 
-const EMPTY_RECORD: ParseApiObject = {
-  patient: { name: 'No Document Uploaded', birth_date: 'N/A', gender: 'N/A', marital_status: 'N/A', address: 'N/A', telephone: 'N/A' },
-  medications: [],
-  problems: [],
-  allergies: [],
-  immunizations: [],
-  vitals: [],
-  procedures: [],
-  social_history: []
-};
-
 export interface SavedParseRecord {
   objectId: string;
   createdAt: string;
@@ -384,7 +373,7 @@ function findSection(xmlDoc: Document, templatePatterns: string[], keywords: str
     for (const t of templates) {
       const root = getAttr(t, 'root');
       for (const p of templatePatterns) {
-        if (root === p) return sec;
+        if (root.includes(p)) return sec;
       }
     }
     const codeEl = getFirstElement(sec, 'code');
@@ -820,11 +809,10 @@ function JsonNode({ name, value, isLast = true }: JsonNodeProps) {
 export default function App() {
   Parse.initialize(PARSE_APP_ID, PARSE_JS_KEY);
   Parse.serverURL = PARSE_SERVER_URL;
-  Parse.setAsyncStorage(window.sessionStorage);
+  Parse.setAsyncStorage(window.localStorage);
 
   const [xmlText, setXmlText] = useState<string>('');
   const [fileName, setFileName] = useState<string>('No file selected');
-  const [savedData, setSavedData] = useState<ParseApiObject | null>(null); // a record loaded from the cloud
   const [activeTab, setActiveTab] = useState<'visual' | 'json' | 'xml' | 'parse-api'>('visual');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [toast, setToast] = useState<ToastNotification | null>(null);
@@ -837,8 +825,20 @@ export default function App() {
 
   // Parse C-CDA document memoized
   const parsedData = useMemo<ParsedResult>(() => {
-    if (savedData || !xmlText.trim()) {
-      return { parseApiObject: savedData || EMPTY_RECORD, durationMs: '0' };
+    if (!xmlText.trim()) {
+      return {
+        parseApiObject: {
+          patient: { name: 'No Document Uploaded', birth_date: 'N/A', gender: 'N/A', marital_status: 'N/A', address: 'N/A', telephone: 'N/A' },
+          medications: [],
+          problems: [],
+          allergies: [],
+          immunizations: [],
+          vitals: [],
+          procedures: [],
+          social_history: []
+        },
+        durationMs: '0'
+      };
     }
     try {
       return parseCCDA(xmlText);
@@ -859,7 +859,7 @@ export default function App() {
         durationMs: '0'
       };
     }
-  }, [xmlText, savedData]);
+  }, [xmlText]);
 
   const { parseApiObject, durationMs, error } = parsedData;
   const { patient, medications, problems, allergies, immunizations, vitals, procedures, social_history } = parseApiObject;
@@ -896,10 +896,10 @@ export default function App() {
         parseApiObject
       };
       setSavedRecords(prev => [newRecord, ...prev]);
-      showNotification(`Saved to cloud!`, 'success');
+      showNotification(`Saved to Parse API via Parse.Object (ID: ${savedObject.id})!`, 'success');
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to save to cloud';
-      showNotification(`Cloud upload error: ${msg}`, 'error');
+      const msg = err instanceof Error ? err.message : 'Failed to save to Parse API';
+      showNotification(`Parse SDK Save Error: ${msg}`, 'error');
     } finally {
       setIsSyncing(false);
       setSyncStatus(null);
@@ -927,7 +927,7 @@ export default function App() {
       }));
 
       setSavedRecords(records);
-      showNotification(`Successfully retrieved ${records.length} cloud records!`, 'success');
+      showNotification(`Successfully retrieved ${records.length} Parse API records!`, 'success');
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Fetch failed';
       showNotification(`Parse SDK Fetch Error: ${msg}`, 'error');
@@ -939,9 +939,7 @@ export default function App() {
 
   const handleLoadSavedRecord = (record: SavedParseRecord) => {
     setFileName(record.fileName);
-    setXmlText('');
-    setSavedData({ ...EMPTY_RECORD, ...record.parseApiObject });
-    showNotification(`Loaded ${record.patientName} (${record.objectId}) into viewer!`, 'success');
+    showNotification(`Loaded ${record.patientName} (${record.objectId}) into Parse API Viewer!`, 'success');
     setActiveTab('json');
   };
 
@@ -954,10 +952,10 @@ export default function App() {
       await objectToDelete.destroy();
 
       setSavedRecords(prev => prev.filter(r => r.objectId !== objectId));
-      showNotification(`Deleted cloud record ${objectId}`, 'success');
+      showNotification(`Deleted record ${objectId} via Parse SDK`, 'success');
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Delete failed';
-      showNotification(`Cloud record delete error: ${msg}`, 'error');
+      showNotification(`Parse SDK Delete Error: ${msg}`, 'error');
     } finally {
       setIsSyncing(false);
     }
@@ -969,7 +967,6 @@ export default function App() {
       const reader = new FileReader();
       reader.onload = (evt: ProgressEvent<FileReader>) => {
         if (evt.target?.result && typeof evt.target.result === 'string') {
-          setSavedData(null);
           setXmlText(evt.target.result);
           setFileName(file.name);
           showNotification(`Successfully parsed ${file.name}`);
@@ -986,7 +983,6 @@ export default function App() {
       const reader = new FileReader();
       reader.onload = (evt: ProgressEvent<FileReader>) => {
         if (evt.target?.result && typeof evt.target.result === 'string') {
-          setSavedData(null);
           setXmlText(evt.target.result);
           setFileName(file.name);
           showNotification(`Uploaded & parsed ${file.name}`);
@@ -999,7 +995,7 @@ export default function App() {
   const copyJson = () => {
     navigator.clipboard.writeText(JSON.stringify(parseApiObject, null, 2));
     setIsCopied(true);
-    showNotification('JSON copied to clipboard!');
+    showNotification('Parse API JSON object copied to clipboard!');
     setTimeout(() => setIsCopied(false), 2000);
   };
 
@@ -1008,10 +1004,10 @@ export default function App() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${fileName.replace(/\.[^/.]+$/, "")}.json`;
+    a.download = `${fileName.replace(/\.[^/.]+$/, "")}_parse_api.json`;
     a.click();
     URL.revokeObjectURL(url);
-    showNotification('Downloaded JSON!');
+    showNotification('Downloaded Parse API JSON object!');
   };
 
   const filterList = <T,>(list: T[], keys: (keyof T)[]): T[] => {
@@ -1152,7 +1148,7 @@ export default function App() {
                   Click to upload or drag & drop C-CDA XML file
                 </p>
                 <p style={{ fontSize: '12px', color: '#64748b', marginTop: '4px' }}>
-                  Parses HL7 C-CDA into JSON Format
+                  Parses HL7 C-CDA into JSON Parse API Format
                 </p>
               </div>
 
@@ -1180,7 +1176,7 @@ export default function App() {
                 </div>
 
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', paddingTop: '10px', borderTop: '1px solid #334155' }}>
-                  <button onClick={handleSaveToParseApi} disabled={isSyncing || !!error || !xmlText.trim()} className="btn-action-purple">
+                  <button onClick={handleSaveToParseApi} disabled={isSyncing || !!error} className="btn-action-purple">
                     <IconUploadCloud className="w-4 h-4" />
                     {isSyncing ? renderString(syncStatus || 'Saving...') : 'Save to Cloud'}
                   </button>
@@ -1211,13 +1207,13 @@ export default function App() {
                 onClick={() => setActiveTab('json')}
                 className={`tab-btn ${activeTab === 'json' ? 'tab-btn-active-purple' : ''}`}
               >
-                <IconCode className="w-4 h-4" /> JSON Object
+                <IconCode className="w-4 h-4" /> Parse API JSON Object
               </button>
               <button
                 onClick={() => setActiveTab('parse-api')}
                 className={`tab-btn ${activeTab === 'parse-api' ? 'tab-btn-active-emerald' : ''}`}
               >
-                <IconCloud className="w-4 h-4" /> Cloud Storage ({savedRecords.length})
+                <IconCloud className="w-4 h-4" /> Parse API Storage ({savedRecords.length})
               </button>
               <button
                 onClick={() => setActiveTab('xml')}
@@ -1273,7 +1269,7 @@ export default function App() {
                 {/* METRICS COUNTER GRID */}
                 <div className="metrics-grid">
                   <div className="metric-item">
-                    <span className="metric-label">Medications</span>
+                    <span className="metric-label">Meds</span>
                     <span className="metric-val" style={{ color: '#059669' }}>{medications.length}</span>
                   </div>
                   <div className="metric-item">
@@ -1285,7 +1281,7 @@ export default function App() {
                     <span className="metric-val" style={{ color: '#d97706' }}>{allergies.length}</span>
                   </div>
                   <div className="metric-item">
-                    <span className="metric-label">Immunizations</span>
+                    <span className="metric-label">Imm</span>
                     <span className="metric-val" style={{ color: '#0284c7' }}>{immunizations.length}</span>
                   </div>
                   <div className="metric-item">
@@ -1525,7 +1521,7 @@ export default function App() {
           {activeTab === 'json' && (
             <div className="card" style={{ padding: 0, overflow: 'hidden' }}>
               <div style={{ padding: '12px 20px', background: '#f8fafc', borderBottom: '1px solid #e2e8f0', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span style={{ fontSize: '13px', fontWeight: 700, fontFamily: 'monospace' }}>JSON Object Output</span>
+                <span style={{ fontSize: '13px', fontWeight: 700, fontFamily: 'monospace' }}>Parse API JSON Object Output</span>
                 <div style={{ display: 'flex', gap: '8px' }}>
                   <button onClick={copyJson} className="btn-action-purple" style={{ width: 'auto', padding: '6px 14px' }}>
                     <IconCopy className="w-4 h-4" /> Copy JSON
@@ -1553,7 +1549,7 @@ export default function App() {
                 </div>
 
                 <div style={{ display: 'flex', gap: '12px' }}>
-                  <button onClick={handleSaveToParseApi} disabled={isSyncing || !!error || !xmlText.trim()} className="btn-action-purple" style={{ width: 'auto', padding: '8px 16px' }}>
+                  <button onClick={handleSaveToParseApi} disabled={isSyncing} className="btn-action-purple" style={{ width: 'auto', padding: '8px 16px' }}>
                     <IconUploadCloud className="w-4 h-4" /> Save to Cloud
                   </button>
                   <button onClick={handleFetchFromParseApi} disabled={isSyncing} className="btn-preset" style={{ padding: '8px 16px' }}>
@@ -1564,7 +1560,7 @@ export default function App() {
 
               <div className="card" style={{ padding: 0, overflow: 'hidden' }}>
                 <div style={{ padding: '14px 20px', background: '#f8fafc', borderBottom: '1px solid #e2e8f0', fontWeight: 700, fontSize: '13px' }}>
-                  Retrieved Cloud Objects ({savedRecords.length})
+                  Retrieved Parse API Objects ({savedRecords.length})
                 </div>
                 <div style={{ padding: '16px', overflowX: 'auto' }}>
                   {savedRecords.length === 0 ? (
@@ -1612,7 +1608,7 @@ export default function App() {
               </div>
               <textarea
                 value={xmlText}
-                onChange={(e) => { setSavedData(null); setXmlText(e.target.value); }}
+                onChange={(e) => setXmlText(e.target.value)}
                 style={{ width: '100%', height: '550px', padding: '20px', background: '#0f172a', color: '#f8fafc', fontFamily: 'monospace', fontSize: '12px', border: 'none', resize: 'none', lineHeight: 1.5 }}
                 spellCheck={false}
               />
@@ -1626,8 +1622,9 @@ export default function App() {
           <div style={{ maxWidth: '1280px', margin: '0 auto', padding: '0 20px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
               <IconSparkles className="w-4 h-4 text-sky-600" />
-              <span>C-CDA Parser </span>
+              <span>Client-side C-CDA Parser &amp; Parse API Generator</span>
             </div>
+            <span>Parse JS SDK Integration • Light Theme</span>
           </div>
         </footer>
       </div>
