@@ -58,8 +58,8 @@ function tableObjects({ headers = [], rows = [] }) {
     .map((r) => Object.fromEntries(r.cells.map((c, i) => [keys[i] || `col${i + 1}`, c])));
 }
 
-const DATE_HEADER = /^(\d{4}-?\d{2}|\d{1,2}\/\d{1,2}\/\d{4}|(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.? \d{1,2},? \d{4})/i;
-
+const text = buffer.toString("utf8");
+if (/<!DOCTYPE|<!ENTITY/i.test(text)) throw new Error("This XML file isn't allowed");
 // Vitals tables are often wide. Turn them into one { vital, value, date } object per reading.
 function vitalObjects(table) {
   const { headers = [], rows = [] } = table;
